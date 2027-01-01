@@ -1,0 +1,680 @@
+#!/usr/bin/env bash
+# sybr - command-line front end for SYBR.
+#
+# Works in two modes, chosen automatically from what's next to this script:
+#   container  sybr.sif (Apptainer/Singularity)          - sybr-<version>
+#   native     pipeline/ + a conda env (no container)    - sybr-native-<version>
+#
+#   sybr init <dir>              create a new project folder
+#   sybr run [--project DIR] ... run the pipeline (default project: current dir)
+#   sybr shell [--project DIR]   interactive shell inside the container
+#   sybr test                    run the container's built-in smoke test
+#   sybr version                 show container / runtime info
+#
+# Any arguments after `run` are passed straight to the pipeline's own
+# runner (sybr.sh), e.g. `sybr run -j 12 -n`. `sybr -j 12` is shorthand
+# for `sybr run -j 12`.
+
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SYBR_HOME="${SYBR_HOME:-$(dirname "$SELF")}"
+SIF="${SYBR_SIF:-$SYBR_HOME/sybr.sif}"
+TEMPLATE_CONFIG="$SYBR_HOME/templates/run_sybr_config.yaml"
+PIPE="$SYBR_HOME/pipeline"
+ENV_PREFIX="${SYBR_ENV:-$SYBR_HOME/env}"
+
+if [ -n "${SYBR_MODE:-}" ]; then
+    MODE="$SYBR_MODE"
+elif [ -f "$PIPE/Snakefile" ]; then
+    MODE=native
+else
+    MODE=container
+fi
+
+die()  { echo "[sybr] ERROR: $*" >&2; exit 1; }
+info() { echo "[sybr] $*" >&2; }
+
+# ── native mode ─────────────────────────────────────────────────────────────
+# Puts the pinned conda env and the pipeline's bundled tools on PATH, isolated
+# from the user's own Python/Perl/R libraries (which could shadow the pinned
+# packages).
+native_setup() {
+    [ -x "$ENV_PREFIX/bin/snakemake" ] \
+        || die "conda environment not found at $ENV_PREFIX - run install.sh first"
+    export CONDA_PREFIX="$ENV_PREFIX"
+    export PATH="$ENV_PREFIX/bin:$PIPE:$PIPE/tools/DESCHRAMBLER/code:$PIPE/tools/DESCHRAMBLER/code/makeBlocks:$PIPE/tools/DESCHRAMBLER/script:$PIPE/tools/product/bin:$PATH"
+    unset PYTHONPATH PYTHONHOME PERL5LIB PERL_LOCAL_LIB_ROOT PERL_MB_OPT PERL_MM_OPT R_LIBS R_HOME
+    export PYTHONNOUSERSITE=1
+    export R_LIBS_USER="$ENV_PREFIX/lib/R/library"
+    # packages' own conda activation hooks (e.g. for R)
+    local f
+    set +u
+    for f in "$ENV_PREFIX"/etc/conda/activate.d/*.sh; do
+        [ -f "$f" ] && . "$f"
+    done
+    set -u
+    # C.UTF-8 doesn't exist on older systems such as CentOS 7
+    local loc
+    loc="$(locale -a 2>/dev/null | grep -i -m1 -E '^(c\.utf-?8|en_us\.utf-?8)$' || true)"
+    export LC_ALL="${loc:-C}"
+    # The bundled C++ tools (DESCHRAMBLER, Satsuma2) need a newer libstdc++
+    # than older systems ship (CentOS 7 has GCC 4.8's). Expose the env's copy -
+    # only libstdc++/libgcc_s, not all of env/lib, so system programs are
+    # unaffected. install.sh creates the folder; create it here if missing.
+    local cxx="$ENV_PREFIX/lib/sybr-cxx"
+    if [ ! -e "$cxx/libstdc++.so.6" ]; then
+        { mkdir -p "$cxx" && ln -sf ../libstdc++.so.6 ../libgcc_s.so.1 "$cxx/"; } 2>/dev/null || true
+    fi
+    export LD_LIBRARY_PATH="$cxx${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+# Per-project working directory laid out like /opt/sybr in the container: the
+# pipeline (symlinked, read-only) plus the project's inputs/, outputs/, config,
+# and the persistent logs/ and .snakemake/ state from .sybr/.
+native_rundir() {
+    local project="$1" f
+    RUNDIR="$project/.sybr/run"
+    mkdir -p "$RUNDIR"
+    for f in Snakefile modules script_base tools sybr.sh pipeline_paths.yaml genome_length_maker.sh; do
+        ln -sfn "$PIPE/$f" "$RUNDIR/$f"
+    done
+    ln -sfn "$(readlink -f "$project/inputs")"  "$RUNDIR/inputs"
+    ln -sfn "$(readlink -f "$project/outputs")" "$RUNDIR/outputs"
+    ln -sfn "$project/run_sybr_config.yaml"     "$RUNDIR/run_sybr_config.yaml"
+    ln -sfn "$project/.sybr/logs"               "$RUNDIR/logs"
+    ln -sfn "$project/.sybr/snakemake"          "$RUNDIR/.snakemake"
+}
+
+usage() {
+    cat <<EOF
+SYBR - synteny, breakpoint (EBA), enrichment and ancestral-genome pipeline
+
+Usage:
+  sybr init <project-dir>          Create a new project folder with an inputs/
+                                   skeleton, outputs/, and a default config.
+  sybr init --example <dir>        Same, with the config preset for the
+                                   fast-track example data (pre-computed
+                                   alignments; see README).
+  sybr init --validation <dir>     A ready-to-run validation project: the
+                                   built-in simulated genomes (hg38 chr19-22,
+                                   23 known breakpoints), their alignments,
+                                   the truth set and the settings. Add
+                                   --align to compute the alignments (~1.5 h).
+                                   All also write <dir>/submit_sybr.sh, a
+                                   SLURM job script for that project. Set its
+                                   resources with --partition P --cores N
+                                   --mem 64G --time 48:00:00 (defaults: 8
+                                   cores, 32G, 24 h).
+  sybr jobscript [--project DIR] [--partition P] [--cores N] [--mem M]
+                 [--time T] [--args "-w ... -p ..."] [--force]
+                                   Write submit_sybr.sh for an existing project.
+  sybr run [--project DIR] [ARGS]  Run the pipeline on a project
+                                   (DIR defaults to the current directory).
+                                   ARGS go to the pipeline runner, e.g.
+                                     -j 12        use 12 cores
+                                     -n           dry run
+                                     -w 100000,300000 -p 30000
+                                     -y           accept input corrections
+                                                  without asking (batch jobs)
+                                     --help       full list of pipeline flags
+                                   Before the pipeline starts, the input files
+                                   are checked as by 'sybr prepare': corrections
+                                   are shown and applied only if you answer y;
+                                   if a file can't be corrected, or you answer
+                                   n, the run stops with a message.
+  sybr prepare [--project DIR] [--check] [--yes] [--no-backup]
+                                   Check every file in inputs/, show what can be
+                                   corrected (numeric FASTA headers with an
+                                   old/new table in inputs/prepare_inputs/
+                                   header_maps/, applied to all other files;
+                                   required columns/rows, separators, line
+                                   endings) and apply it after you confirm.
+                                   Reports what can't be corrected (organelle
+                                   sequences, chromosomes mixed with scaffolds,
+                                   ...) with line numbers. --check: report only.
+                                   --yes: don't ask. Previous versions go to
+                                   inputs/prepare_inputs/original/.
+  sybr lengths [-k KB,KB,...]      Optional. 'sybr run' builds all_sequence_lengths.txt
+                                   automatically from inputs/fasta/; use this only to
+                                   create inputs/synteny_processing/all_sequence_lengths.txt
+                                   yourself (e.g. to hand-edit it). -k must match the
+                                   window sizes you run with (-w), in kb.
+  sybr exec <command> [args...]    Run any tool inside the container with the
+                                   project mounted, e.g. sybr exec seqkit stats inputs/fasta/*.fa
+  sybr shell [--project DIR]       Open a shell inside the container with the
+                                   project mounted (for debugging).
+  sybr test                        Run the container's built-in smoke test.
+  sybr version                     Show container and runtime versions.
+  sybr help                        Show this message.
+
+Typical workflow:
+  sybr init my_project
+  cd my_project
+  # put genomes/alignments in inputs/, edit run_sybr_config.yaml
+  sybr run -n                      # check inputs, show the plan
+  sybr run -j 12
+
+Environment overrides:
+  SYBR_SIF       path to a different sybr.sif, or to a sandbox directory made with
+                 'apptainer build --sandbox DIR sybr.sif' (default: $SIF)
+  SYBR_RUNTIME   path to the apptainer/singularity binary to use
+EOF
+}
+
+# On clusters the runtime is often missing from a batch job's PATH, or only
+# available after `module load`, so also try SYBR_RUNTIME and the usual
+# install locations before giving up.
+find_runtime() {
+    if [ -n "${SYBR_RUNTIME:-}" ]; then
+        [ -x "$SYBR_RUNTIME" ] || die "SYBR_RUNTIME=$SYBR_RUNTIME is not an executable file"
+        "$SYBR_RUNTIME" --version >/dev/null 2>&1 \
+            || die "SYBR_RUNTIME=$SYBR_RUNTIME doesn't run on $(hostname): $("$SYBR_RUNTIME" --version 2>&1 | head -1)"
+        echo "$SYBR_RUNTIME"
+        return
+    fi
+    # Take the first candidate that actually starts (skips e.g. a copy built
+    # for a newer glibc than this node has).
+    local c broken=""
+    for c in apptainer singularity \
+             /usr/local/bin/apptainer /usr/bin/apptainer /opt/apptainer/bin/apptainer \
+             "$HOME/.local/bin/apptainer" "$HOME/.local/apptainer/bin/apptainer" \
+             /usr/local/bin/singularity /usr/bin/singularity; do
+        command -v "$c" >/dev/null 2>&1 || continue
+        if "$c" --version >/dev/null 2>&1; then
+            echo "$c"
+            return
+        fi
+        broken="$broken $(command -v "$c")"
+    done
+    [ -z "$broken" ] || echo "[sybr] skipped apptainer/singularity that won't run here:$broken" >&2
+    die "neither 'apptainer' nor 'singularity' found on $(hostname) (PATH=$PATH).
+       On a cluster whose compute nodes lack it, install it into your home once
+       (from the login node):  ./install.sh --user-apptainer
+       or load it in the job (e.g. 'module load apptainer'), or point SYBR_RUNTIME
+       at the binary:  export SYBR_RUNTIME=/path/to/apptainer
+       On your own machine, run install.sh."
+}
+
+# SIF may also be a sandbox directory (apptainer build --sandbox DIR sybr.sif),
+# which avoids unpacking the image on every run where squashfs can't be mounted.
+need_sif() {
+    [ -f "$SIF" ] || [ -d "$SIF" ] \
+        || die "container not found: $SIF (run install.sh, or set SYBR_SIF)"
+}
+
+# The container's environment, passed explicitly so it doesn't depend on the
+# image's %environment metadata (a sandbox converted from the .sif loses it).
+# Must match %environment in sybr.def.
+CONTAINER_ENV=(
+    --env "CONDA_ENV_NAME=sybr2"
+    --env "PATH=/opt/conda/envs/sybr2/bin:/opt/sybr:/opt/sybr/tools/DESCHRAMBLER/code:/opt/sybr/tools/DESCHRAMBLER/code/makeBlocks:/opt/sybr/tools/DESCHRAMBLER/script:/opt/sybr/tools/product/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    --env "LC_ALL=C.UTF-8"
+)
+
+# Fills the global BINDS array for a project directory.
+# - the project itself at the same path, so any absolute host paths inside
+#   run_sybr_config.yaml (e.g. a Scaffolds.txt under the project) resolve
+#   identically inside the container
+# - inputs/ and outputs/ onto the container's default relative locations
+#   (readlink -f so symlinked data directories work too)
+# - the project's config over the container's baked-in default config
+check_project() {
+    local project="$1"
+    [ -f "$project/run_sybr_config.yaml" ] \
+        || die "no run_sybr_config.yaml in $project (create a project with: sybr init <dir>)"
+    [ -d "$project/inputs" ] \
+        || die "no inputs/ directory in $project"
+    mkdir -p "$project/outputs" "$project/.sybr/logs" "$project/.sybr/snakemake"
+}
+
+build_binds() {
+    local project="$1"
+    check_project "$project"
+
+    # .sybr/ keeps the pipeline's logs/ and Snakemake's .snakemake/ state in
+    # the project, so they survive the run (and batch jobs) instead of
+    # living in the small, throwaway --writable-tmpfs overlay.
+    BINDS=(
+        --bind "$project:$project"
+        --bind "$(readlink -f "$project/inputs"):/opt/sybr/inputs"
+        --bind "$(readlink -f "$project/outputs"):/opt/sybr/outputs"
+        --bind "$project/run_sybr_config.yaml:/opt/sybr/run_sybr_config.yaml"
+        --bind "$project/.sybr/logs:/opt/sybr/logs"
+        --bind "$project/.sybr/snakemake:/opt/sybr/.snakemake"
+    )
+}
+
+# Splits "--project DIR" out of the argument list. Sets PROJECT and ARGS.
+parse_project() {
+    PROJECT="$PWD"
+    ARGS=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --project)
+                [ $# -ge 2 ] || die "--project needs a directory"
+                PROJECT="$2"; shift 2 ;;
+            --project=*)
+                PROJECT="${1#*=}"; shift ;;
+            *)
+                ARGS+=("$1"); shift ;;
+        esac
+    done
+    [ -d "$PROJECT" ] || die "project directory not found: $PROJECT"
+    PROJECT="$(readlink -f "$PROJECT")"
+}
+
+cmd_init() {
+    local template="$TEMPLATE_CONFIG" dir="" example=0 validation=0 align=0
+    local partition="" cores=8 mem=32G time=24:00:00
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --example)   example=1; template="$SYBR_HOME/templates/run_sybr_config.example.yaml"; shift ;;
+            --validation) validation=1; shift ;;
+            --align)     align=1; shift ;;
+            --partition) partition="${2:?--partition needs a name}"; shift 2 ;;
+            --cores)     cores="${2:?--cores needs a number}"; shift 2 ;;
+            --mem)       mem="${2:?--mem needs a size, e.g. 64G}"; shift 2 ;;
+            --time)      time="${2:?--time needs a limit, e.g. 48:00:00}"; shift 2 ;;
+            -*)          die "unknown option for init: $1" ;;
+            *)           [ -z "$dir" ] || die "only one project directory, got: $dir $1"; dir="$1"; shift ;;
+        esac
+    done
+    [ -n "$dir" ] || die "usage: sybr init [--example | --validation [--align]] [--partition P] [--cores N] [--mem M] [--time T] <project-dir>"
+    case "$cores" in ''|*[!0-9]*) die "--cores must be a number: $cores" ;; esac
+    [ "$example" -eq 1 ] && [ "$validation" -eq 1 ] && die "use either --example or --validation, not both"
+    [ "$align" -eq 1 ] && [ "$validation" -eq 0 ] && die "--align is only for --validation"
+
+    # --validation: the built-in simulated data set (validation/), unpacked into <dir>
+    if [ "$validation" -eq 1 ]; then
+        local maker="$SYBR_HOME/validation/make_validation_project.sh"
+        [ -x "$maker" ] || die "validation data missing: $maker"
+        local vargs=(--cores "$cores" --mem "$mem" --time "$time")
+        [ -n "$partition" ] && vargs+=(--partition "$partition")
+        [ "$align" -eq 1 ] && vargs+=(--align)
+        SYBR="$SELF" "$maker" "${vargs[@]}" "$dir"
+        return
+    fi
+    [ -e "$dir/run_sybr_config.yaml" ] \
+        && die "$dir already contains run_sybr_config.yaml - refusing to overwrite"
+    [ -f "$template" ] || die "template config missing: $template"
+
+    mkdir -p \
+        "$dir/inputs/fasta" \
+        "$dir/inputs/Ancestor_seq_reconstruction/LastZ_alignments" \
+        "$dir/inputs/synteny_processing/Satsuma_alignments" \
+        "$dir/inputs/eba_analysis" \
+        "$dir/inputs/enrichment_analysis" \
+        "$dir/inputs/HGTs" \
+        "$dir/outputs"
+    cp "$template" "$dir/run_sybr_config.yaml"
+
+    cat > "$dir/inputs/README.txt" <<'EOF'
+Put your input data here. Which files are required depends on the stages
+enabled under run_stages in ../run_sybr_config.yaml; `sybr run` checks
+them before starting and lists anything missing.
+
+fasta/                                   genome FASTA files, one per species,
+                                         named <species>.fa and not compressed
+                                         (gunzip .fa.gz/.fna.gz first; `sybr prepare`
+                                         renames .fna/.fasta to .fa). Rules:
+                                         - nuclear chromosomes only: remove
+                                           mitochondrial and plastid sequences
+                                         - all chromosomes or all scaffolds: remove
+                                           unplaced/unlocalized/random/alt/patch
+                                           sequences from chromosome-level assemblies
+                                         - chromosome numbers come from the header
+                                           (chr7, 7, "chromosome 7"); names without a
+                                           number (X, R, 2L) are numbered after the
+                                           highest - shown as WARN before renaming
+                                         See README section "Input files: checks and
+                                         corrections".
+synteny_processing/all_sequence_lengths.txt
+                                         OPTIONAL - generated automatically from fasta/
+                                         for your window sizes if you don't supply it
+synteny_processing/Satsuma_alignments/   pre-computed Satsuma .txt files
+                                         (only if run_satsuma_alignment: false)
+synteny_processing/Scaffolds.txt         only if eba_format.scaffolds_file
+                                         points here instead of ALL_CHROMOSOMES
+eba_analysis/classification.eba
+enrichment_analysis/protein_annotation.tsv
+Ancestor_seq_reconstruction/tree.txt         Newick tree, strictly bifurcating,
+                                             with branch lengths, "@" on the
+                                             ancestor to reconstruct
+Ancestor_seq_reconstruction/species_info.txt one line per species:
+                                             <name> <0=ref|1=ingroup|2=outgroup> <1=chromosome assembly|0=scaffolds>
+                                             reference species listed FIRST
+Ancestor_seq_reconstruction/LastZ_alignments/ pre-computed .axt files
+                                             (only if run_lastz_alignment: false)
+HGTs/hgt.txt                             HGT coordinates (for hgt_overlap_analysis)
+EOF
+
+    local args=""
+    [ "$example" -eq 1 ] && args="-w 30000,60000,90000 -p 3000"
+    write_job_script "$(readlink -f "$dir")" "$partition" "$cores" "$mem" "$time" "$args"
+
+    info "created project: $(readlink -f "$dir")"
+    info "next: add your data to $dir/inputs/ (see inputs/README.txt),"
+    info "      edit $dir/run_sybr_config.yaml, then:"
+    info "      cd $dir && sybr run -j <cores>"
+    info "  or, on a SLURM cluster:  sbatch $dir/submit_sybr.sh"
+    info "      (resources: edit the #SBATCH lines at the top of submit_sybr.sh)"
+}
+
+# `sybr jobscript`: (re)write submit_sybr.sh for an existing project.
+cmd_jobscript() {
+    local project="." partition="" cores=8 mem=32G time=24:00:00 args="" force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --project)   project="${2:?--project needs a directory}"; shift 2 ;;
+            --partition) partition="${2:?--partition needs a name}"; shift 2 ;;
+            --cores)     cores="${2:?--cores needs a number}"; shift 2 ;;
+            --mem)       mem="${2:?--mem needs a size, e.g. 64G}"; shift 2 ;;
+            --time)      time="${2:?--time needs a limit, e.g. 48:00:00}"; shift 2 ;;
+            --args)      args="${2?--args needs pipeline flags}"; shift 2 ;;
+            --force)     force=1; shift ;;
+            *)           die "unknown option for jobscript: $1" ;;
+        esac
+    done
+    case "$cores" in ''|*[!0-9]*) die "--cores must be a number: $cores" ;; esac
+    [ -f "$project/run_sybr_config.yaml" ] || die "$project is not a SYBR project (no run_sybr_config.yaml)"
+    project="$(readlink -f "$project")"
+    [ ! -e "$project/submit_sybr.sh" ] || [ "$force" -eq 1 ] \
+        || die "$project/submit_sybr.sh exists - use --force to overwrite"
+    write_job_script "$project" "$partition" "$cores" "$mem" "$time" "$args"
+    info "wrote $project/submit_sybr.sh - submit with: sbatch $project/submit_sybr.sh"
+}
+
+# SLURM job script for one project, with this sybr and the project's paths
+# filled in.
+write_job_script() {
+    local project="$1" partition="$2" cores="$3" mem="$4" time="$5" args="$6"
+    local name part_line
+    name="sybr_$(basename "$project")"
+    if [ -n "$partition" ]; then
+        part_line="#SBATCH --partition=$partition"
+    else
+        part_line="##SBATCH --partition=compute       # uncomment and set if your cluster needs it"
+    fi
+    cat > "$project/submit_sybr.sh" <<EOF
+#!/bin/bash -l
+#SBATCH --job-name=$name
+#SBATCH --output=$project/logs/sybr_%j.out
+$part_line
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=$cores
+#SBATCH --mem=$mem
+#SBATCH --time=$time
+# Each #SBATCH option on its own line. The core count is set only here:
+# SYBR uses --cpus-per-task (or --ntasks-per-node / --ntasks if you use those).
+#
+# Submit:  sbatch $project/submit_sybr.sh
+# Watch:   squeue -u \$USER;  tail -f $project/logs/sybr_<jobid>.out
+
+# Written by 'sybr init' for this project.
+# Input files are checked when the run starts. A batch job can't ask you to
+# confirm corrections, so it stops if any are needed: run 'sybr prepare' on
+# the login node first to review and apply them (or add -y to SYBR_ARGS to
+# accept them unseen).
+SYBR="$SYBR_HOME/sybr"
+PROJECT="$project"
+SYBR_ARGS="$args"       # extra pipeline flags, e.g. "-w 30000,60000,90000 -p 3000"
+
+CORES="\${SLURM_CPUS_PER_TASK:-\${SLURM_NTASKS_PER_NODE:-\${SLURM_NTASKS:-1}}}"
+
+echo "Job           = \$SLURM_JOB_ID on \$(hostname -s)"
+echo "Project       = \$PROJECT"
+echo "Cores         = \$CORES"
+echo "Memory        = \${SLURM_MEM_PER_NODE:-?} MB"
+echo "Start         = \$(date)"
+echo ""
+
+[ -x "\$SYBR" ] || { echo "ERROR: sybr not found at \$SYBR"; exit 1; }
+[ -f "\$PROJECT/run_sybr_config.yaml" ] || { echo "ERROR: no run_sybr_config.yaml in \$PROJECT"; exit 1; }
+
+# shellcheck disable=SC2086
+"\$SYBR" run --project "\$PROJECT" -j "\$CORES" \$SYBR_ARGS
+status=\$?
+
+echo ""
+echo "End           = \$(date)"
+echo "Exit status   = \$status"
+[ "\$status" -eq 0 ] && echo "Results: \$PROJECT/outputs" \\
+                    || echo "Logs:    \$PROJECT/.sybr/snakemake/log/ (latest file)"
+exit "\$status"
+EOF
+    chmod +x "$project/submit_sybr.sh"
+    mkdir -p "$project/logs"
+}
+
+# `cores: N` in run_sybr_config.yaml sets -j when -j/--cores isn't given.
+apply_config_cores() {
+    local a
+    for a in ${ARGS[@]+"${ARGS[@]}"}; do
+        case "$a" in -j|--cores|-j[0-9]*|--cores=*|-h|--help|-u|--unlock) return ;; esac
+    done
+    local cores
+    cores="$(sed -n 's/^cores:[[:space:]]*"\{0,1\}\([0-9][0-9]*\).*/\1/p' "$PROJECT/run_sybr_config.yaml" | head -1)"
+    if [ -n "$cores" ]; then
+        ARGS=(-j "$cores" ${ARGS[@]+"${ARGS[@]}"})
+        info "cores: $cores (from run_sybr_config.yaml)"
+    fi
+}
+
+cmd_run() {
+    parse_project "$@"
+    apply_config_cores
+    if [ "$MODE" = native ]; then
+        native_setup
+        check_project "$PROJECT"
+        native_rundir "$PROJECT"
+        info "project: $PROJECT (native)"
+        cd "$RUNDIR"
+        exec ./sybr.sh ${ARGS[@]+"${ARGS[@]}"}
+    fi
+    local rt; rt="$(find_runtime)"
+    need_sif
+    build_binds "$PROJECT"
+    info "project: $PROJECT"
+    # --writable-tmpfs: the pipeline writes logs/ and small scratch files
+    # relative to its working directory (/opt/sybr), which is read-only in
+    # a built .sif. This overlay is discarded after the run; results go to
+    # the bind-mounted outputs/.
+    # exec the runner explicitly rather than relying on the image's runscript,
+    # which a sandbox converted from the .sif doesn't keep.
+    exec "$rt" exec --writable-tmpfs "${CONTAINER_ENV[@]}" "${BINDS[@]}" --pwd /opt/sybr "$SIF" \
+        /opt/sybr/sybr.sh ${ARGS[@]+"${ARGS[@]}"}
+}
+
+cmd_shell() {
+    parse_project "$@"
+    if [ "$MODE" = native ]; then
+        native_setup
+        info "project: $PROJECT - shell with the SYBR environment (exit to leave)"
+        cd "$PROJECT"
+        exec bash -i
+    fi
+    local rt; rt="$(find_runtime)"
+    need_sif
+    build_binds "$PROJECT"
+    info "project: $PROJECT  (pipeline is in /opt/sybr; run: cd /opt/sybr && ./sybr.sh -j N)"
+    exec "$rt" shell --writable-tmpfs "${CONTAINER_ENV[@]}" "${BINDS[@]}" "$SIF"
+}
+
+cmd_exec() {
+    # only a leading --project is ours; later ones belong to the command
+    local proj=()
+    case "${1:-}" in
+        --project)   proj=("$1" "${2:-}"); shift 2 || shift ;;
+        --project=*) proj=("$1"); shift ;;
+    esac
+    parse_project "${proj[@]}"
+    ARGS=("$@")
+    [ ${#ARGS[@]} -gt 0 ] || die "usage: sybr exec [--project DIR] <command> [args...]"
+    if [ "$MODE" = native ]; then
+        native_setup
+        cd "$PROJECT"
+        exec "${ARGS[@]}"
+    fi
+    local rt; rt="$(find_runtime)"
+    need_sif
+    build_binds "$PROJECT"
+    exec "$rt" exec --writable-tmpfs "${CONTAINER_ENV[@]}" "${BINDS[@]}" --pwd "$PROJECT" "$SIF" "${ARGS[@]}"
+}
+
+# Runs genome_length_maker.sh inside the container with project defaults:
+# -i inputs/fasta, -o inputs/synteny_processing/all_sequence_lengths.txt,
+# -r <reference_name from run_sybr_config.yaml>. Any of these can be
+# overridden by passing the flag explicitly.
+cmd_lengths() {
+    parse_project "$@"
+    local a have_r=0 have_i=0 have_o=0
+    for a in ${ARGS[@]+"${ARGS[@]}"}; do
+        case "$a" in
+            -h|--help)       ARGS=(--help); have_r=1; have_i=1; have_o=1; break ;;
+            -r|--reference)  have_r=1 ;;
+            -i|--input)      have_i=1 ;;
+            -o|--output)     have_o=1 ;;
+        esac
+    done
+
+    local defaults=()
+    [ "$have_i" -eq 1 ] || defaults+=(-i inputs/fasta)
+    [ "$have_o" -eq 1 ] || defaults+=(-o inputs/synteny_processing/all_sequence_lengths.txt)
+    if [ "$have_r" -eq 0 ]; then
+        local ref
+        ref="$(sed -n 's/^reference_name:[[:space:]]*"\{0,1\}\([^"#[:space:]]*\).*/\1/p' \
+               "$PROJECT/run_sybr_config.yaml" | head -1)"
+        [ -n "$ref" ] || die "no reference_name in $PROJECT/run_sybr_config.yaml - pass -r <reference>"
+        defaults+=(-r "$ref")
+    fi
+
+    if [ "$MODE" = native ]; then
+        native_setup
+        cd "$PROJECT"
+        exec genome_length_maker.sh ${defaults[@]+"${defaults[@]}"} ${ARGS[@]+"${ARGS[@]}"}
+    fi
+    local rt; rt="$(find_runtime)"
+    need_sif
+    build_binds "$PROJECT"
+    exec "$rt" exec --writable-tmpfs "${CONTAINER_ENV[@]}" "${BINDS[@]}" --pwd "$PROJECT" "$SIF" \
+        genome_length_maker.sh ${defaults[@]+"${defaults[@]}"} ${ARGS[@]+"${ARGS[@]}"}
+}
+
+# `sybr prepare`: check the input files, show the corrections, apply them after
+# confirmation (`sybr run` does the same before it starts). See
+# script_base/prepare_inputs.py.
+cmd_prepare() {
+    parse_project "$@"
+    check_project "$PROJECT"
+    if [ "$MODE" = native ]; then
+        native_setup
+        cd "$PROJECT"
+        exec python "$PIPE/script_base/prepare_inputs.py" --project "$PROJECT" ${ARGS[@]+"${ARGS[@]}"}
+    fi
+    local rt; rt="$(find_runtime)"
+    need_sif
+    build_binds "$PROJECT"
+    # images built before this command existed don't contain the script, so
+    # the release ships it next to sybr and it is mounted in
+    local script=/opt/sybr/script_base/prepare_inputs.py
+    if [ -f "$SYBR_HOME/prepare_inputs.py" ]; then
+        BINDS+=(--bind "$SYBR_HOME/prepare_inputs.py:/opt/sybr_prepare_inputs.py")
+        script=/opt/sybr_prepare_inputs.py
+    fi
+    exec "$rt" exec --writable-tmpfs "${CONTAINER_ENV[@]}" "${BINDS[@]}" --pwd "$PROJECT" "$SIF" \
+        python3 "$script" --project "$PROJECT" --inputs /opt/sybr/inputs ${ARGS[@]+"${ARGS[@]}"}
+}
+
+# Native counterpart of the container's %test: every tool the pipeline calls.
+native_test() {
+    native_setup
+    local fails=0 name
+    check() {
+        name="$1"; shift
+        if out="$("$@" 2>&1)"; then
+            printf '  ok    %-18s %s\n' "$name" "$(echo "$out" | tail -1)"
+        else
+            printf '  FAIL  %-18s %s\n' "$name" "$(echo "$out" | head -2 | tr '\n' ' ')"
+            fails=$((fails + 1))
+        fi
+    }
+    # programs that print usage and exit non-zero when run without arguments
+    usage_ok() { local o; o="$("$@" 2>&1)" || true; grep -qiE "usage|arg|configure" <<< "$o"; }
+    check snakemake        snakemake --version
+    check python           python -c "import pandas, yaml; print('pandas', pandas.__version__)"
+    check perl-modules     perl -MArray::Utils -MList::Compare -MMath::Round -MBio::TreeIO -e 'print "ok\n"'
+    # conda's R calls /usr/bin/which (hardcoded) when loading 'utils'
+    check which            bash -c '[ -x /usr/bin/which ] && echo /usr/bin/which || { echo "/usr/bin/which missing - R needs it (yum install which)"; exit 1; }'
+    check R-syntenyPlotteR Rscript -e 'suppressMessages(library(syntenyPlotteR)); cat("ok\n")'
+    check seqkit           seqkit version
+    check samtools         bash -c 'samtools --version | head -1'
+    # lastz --version exits non-zero
+    check lastz            bash -c 'lastz --version 2>&1 | grep -m1 "lastz (version"'
+    check axtChain         bash -c 'command -v axtChain chainNet chainPreNet netSyntenic chainSplit faToTwoBit faSize'
+    check inferAdjProb     usage_ok inferAdjProb
+    # (segfaults without arguments; with a missing input it starts up and stops)
+    check deschrambler     bash -c 'deschrambler 0 /nonexistent /dev/null /dev/null 2>&1 | grep -m1 "Minimum weight"'
+    check makeBlocks       usage_ok readNets
+    check SatsumaSynteny2  bash -c 'SatsumaSynteny2 2>&1 | grep -m1 -i wrapper'
+    # every bundled binary must find its libraries (glibc, libstdc++ versions)
+    check bundled-libs     bash -c 'bad=""; while IFS= read -r -d "" b; do
+            head -c4 "$b" | grep -q ELF || continue
+            ldd "$b" 2>&1 | grep -q "not found" && bad="$bad ${b##*/}"
+        done < <(find "$1/tools" -type f -perm -u+x -print0)
+        [ -z "$bad" ] && echo "all resolve" || { echo "missing libraries:$bad"; exit 1; }' _ "$PIPE"
+    check EBA              perl -c "$PIPE/tools/EBA3.0/EBA.pl"
+    if [ "$fails" -eq 0 ]; then
+        echo "All checks passed."
+    else
+        echo "$fails check(s) failed."
+        return 1
+    fi
+}
+
+cmd_test() {
+    if [ "$MODE" = native ]; then
+        native_test
+        return
+    fi
+    local rt; rt="$(find_runtime)"
+    need_sif
+    exec "$rt" test "$SIF"
+}
+
+cmd_version() {
+    if [ "$MODE" = native ]; then
+        native_setup
+        [ -f "$SYBR_HOME/VERSION" ] && echo "sybr:      $(cat "$SYBR_HOME/VERSION") (native, no container)"
+        echo "conda env: $ENV_PREFIX"
+        echo "system:    $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown}"), glibc $(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
+        echo "snakemake: $(snakemake --version 2>/dev/null || echo unknown)"
+        return
+    fi
+    local rt; rt="$(find_runtime)"
+    need_sif
+    [ -f "$SYBR_HOME/VERSION" ] && echo "sybr:      $(cat "$SYBR_HOME/VERSION")"
+    echo "runtime:   $("$rt" --version)"
+    echo "container: $SIF ($(du -sh "$SIF" | cut -f1)$([ -d "$SIF" ] && echo ", sandbox"))"
+    if [ -f "$SIF.sha256" ]; then
+        echo "sha256:    $(cut -d' ' -f1 "$SIF.sha256")"
+    fi
+    echo "snakemake: $("$rt" exec "${CONTAINER_ENV[@]}" "$SIF" snakemake --version 2>/dev/null || echo unknown)"
+}
+
+sub="${1:-help}"
+case "$sub" in
+    init)            shift; cmd_init "$@" ;;
+    jobscript)       shift; cmd_jobscript "$@" ;;
+    prepare)         shift; cmd_prepare "$@" ;;
+    run)             shift; cmd_run "$@" ;;
+    shell)           shift; cmd_shell "$@" ;;
+    lengths)         shift; cmd_lengths "$@" ;;
+    exec)            shift; cmd_exec "$@" ;;
+    test)            cmd_test ;;
+    version|--version) cmd_version ;;
+    help|-h|--help)  usage ;;
+    -*)              cmd_run "$@" ;;
+    *)               die "unknown command: $sub (see: sybr help)" ;;
+esac
