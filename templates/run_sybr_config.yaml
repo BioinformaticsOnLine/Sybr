@@ -1,0 +1,81 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  run_sybr_config.yaml  —  settings for one SYBR project
+#
+#  Created by `sybr init`. Edit the values below, then run:  sybr run -j <cores>
+#  (This file also ships inside sybr.sif as the default config.)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Input / output folders ──────────────────────────────────────────────────
+# Leave these as "inputs" / "outputs" - `sybr run` maps them to the inputs/
+# and outputs/ folders of your project.
+base_input_dir:  "inputs"
+base_output_dir: "outputs"
+
+# ── CPU cores ───────────────────────────────────────────────────────────────
+# Total cores SYBR may use at once (same as `sybr run -j N`; a -j on the
+# command line wins). Leave commented to use every core of the machine.
+# cores: 16
+
+# ── Pipeline stages ─────────────────────────────────────────────────────────
+# true = run the stage, false = skip it.
+# run_satsuma_alignment / run_lastz_alignment: true computes the whole-genome
+# alignments from inputs/fasta/ (slow, hours); set them to false if you supply
+# pre-computed alignments (inputs/synteny_processing/Satsuma_alignments/*.txt
+# and inputs/Ancestor_seq_reconstruction/LastZ_alignments/*.axt).
+run_stages:
+  run_satsuma_alignment: true
+  run_lastz_alignment: true
+  synteny_processing: true
+  eba_analysis: true
+  enrichment_analysis: true
+  chainNet_generation: true
+  Ancestor_seq_reconstruction: true
+  hgt_overlap_analysis: true
+
+# ── Reference genome ────────────────────────────────────────────────────────
+# reference_name    = FASTA basename of the reference: inputs/fasta/<reference_name>.fa
+# reference_species = short name used in species_info.txt, tree.txt and the
+#                     LastZ .axt file names (e.g. "Genus_sps1" -> "sps1")
+reference_name: "Genus_sps1"
+reference_species: "sps1"
+
+# ── EBA (evolutionary breakpoint analysis) ──────────────────────────────────
+eba:
+  n: auto            # number of species analysed; auto = number of alignment files
+  r: auto            # reference species; auto = reference_name
+  p: auto            # primary resolution in kb - must be one of the window sizes
+                     # given with -w (default 100,300,500); auto = the middle one
+  ebr_extension: 0   # bp added to both sides of each EBA breakpoint when writing
+                     # EBRs.txt (0 = EBA's breakpoints as they are); values above
+                     # 5000 give a warning
+  min_probability: 0.85  # a breakpoint enters EBRs.txt only if EBA's best lineage has at
+                     # least this probability (was fixed at 0.90 before; 0.85 keeps
+                     # breakpoints shared by every species when one species is noisy)
+
+# ── Alignment threads (only used when run_satsuma_alignment / ───────────────
+# run_lastz_alignment is true). threads = cores per alignment job,
+# max_parallel = how many alignments run at the same time; keep
+# threads x max_parallel <= cores. Defaults shown.
+# satsuma_align:
+#   threads: 40
+#   max_parallel: 1
+# lastz_align:
+#   threads: 1
+#   max_parallel: 10
+
+# ── Scaffolds ───────────────────────────────────────────────────────────────
+# "ALL_CHROMOSOMES" when every genome is a chromosome-level assembly (third
+# column of species_info.txt is 1). Otherwise give the path to a Scaffolds.txt
+# listing the scaffolds to use, e.g. "inputs/synteny_processing/Scaffolds.txt".
+eba_format:
+  scaffolds_file: "ALL_CHROMOSOMES"
+
+# ── Ancestral reconstruction (DESCHRAMBLER) ─────────────────────────────────
+# resolution = minimum size (bp) of the syntenic blocks the ancestor is built
+# from. "auto" picks it from the reference genome size: ~20000 for a yeast
+# (12-30 Mb), 50000 for ~100 Mb, 300000 for mammals (~3 Gb). Set a number to
+# override. Results: outputs/Ancestor_seq_reconstruction/APCFs.<res>/
+# (e.g. APCFs.20K). The ancestor reconstructed is the node marked '@' in
+# tree.txt: the deeper it is, the fewer blocks are conserved down to it.
+deschrambler:
+  resolution: auto
