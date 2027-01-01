@@ -1,0 +1,144 @@
+diff -ru a/analysis/HomologyByXCorrSlave.cc b/analysis/HomologyByXCorrSlave.cc
+--- a/analysis/HomologyByXCorrSlave.cc	2026-11-02 11:01:22.634870108 +0530
++++ b/analysis/HomologyByXCorrSlave.cc	2026-11-02 11:01:22.634870108 +0530
+@@ -467,7 +467,7 @@
+           sleep(1);
+           continue;
+         }
+-        if (write(sockfd,&slave_id,sizeof(slave_id)) != sizeof(slave_id)) {
++        if (sock_write_full(sockfd,&slave_id,sizeof(slave_id)) != sizeof(slave_id)) {
+           cout << "ERROR sending id to master" << endl;
+           close(sockfd);
+           sockfd=0;
+@@ -489,21 +489,21 @@
+       //unlock results
+       results_mutex.unlock();
+       //write results into the socket
+-      write(sockfd,&results_count,sizeof(results_count));
+-      write(sockfd,rv,results_count*sizeof(t_result));
++      sock_write_full(sockfd,&results_count,sizeof(results_count));
++      sock_write_full(sockfd,rv,results_count*sizeof(t_result));
+       free(rv);
+       //PHASE 3: GET TARGETS
+       //read target count (if -1, set processing_finished)
+       int target_count;
+       t_pair * tv;
+-      read(sockfd,&target_count,sizeof(target_count));
++      if (sock_read_full(sockfd,&target_count,sizeof(target_count)) != sizeof(target_count)) target_count = 0;
+       if (target_count==-1){
+         processing_finished=true;
+       }
+       //read all targets in a single structure in memory
+       if (target_count>0){
+         tv=(t_pair *)malloc(target_count*sizeof(t_pair));
+-        read(sockfd,tv,target_count*sizeof(t_pair));
++        if (sock_read_full(sockfd,tv,target_count*sizeof(t_pair)) != (ssize_t)(target_count*sizeof(t_pair))) target_count = 0;
+         close(sockfd);
+         //lock targets
+         targets_mutex.lock();
+diff -ru a/analysis/WorkQueue.cc b/analysis/WorkQueue.cc
+--- a/analysis/WorkQueue.cc	2026-11-02 11:01:22.634870108 +0530
++++ b/analysis/WorkQueue.cc	2026-11-02 11:01:22.634870108 +0530
+@@ -4,6 +4,7 @@
+ 
+ 
+ #include "WorkQueue.h"
++#include <fcntl.h>
+ 
+ 
+ WorkQueue::WorkQueue(int _minLen, string _sQuery, int _queryChunk, string _sTarget, int _targetChunk, double _minProb, double _sigCutoff, bool _probtable, int _slave_count, int _threads){
+@@ -75,7 +76,7 @@
+     cout<< "ERROR on accept." <<endl;
+   } else {
+     //ALG: read slave_id
+-    int n = read(conn_sockfd,&conn_clientID,sizeof(conn_clientID));
++    int n = sock_read_full(conn_sockfd,&conn_clientID,sizeof(conn_clientID));
+     if (n!=sizeof(conn_clientID) || conn_clientID > slave_count){
+       cout<<"ERROR No valid slave ID received.";
+     } else {
+@@ -105,8 +106,8 @@
+     get_pair(&p[tp],np);
+     tp++;
+   }
+-  write(conn_sockfd,&tp,sizeof(tp));
+-  write(conn_sockfd,p,sizeof(t_pair)*tp);
++  sock_write_full(conn_sockfd,&tp,sizeof(tp));
++  sock_write_full(conn_sockfd,p,sizeof(t_pair)*tp);
+   if (tp){
+     //cout<<"Slave "<<conn_clientID<<" will process "<<tp<<" pairs, I have "<<pending_pair_count()<<" pending pairs on the queue"<<endl;
+     if (idle_slaves[conn_clientID]) {
+@@ -133,7 +134,7 @@
+   slaves_finished_count++;
+   results_mutex.unlock();
+   unsigned int solcount;
+-  read(conn_sockfd,&solcount,sizeof(solcount));
++  if (sock_read_full(conn_sockfd,&solcount,sizeof(solcount)) != sizeof(solcount)) solcount = 0;
+   //ALG: reads results into temp variable TODO: validation!!!
+   t_result r;
+   //cout<<" Current size of resultsv is "<<resultsv.size()<<endl;
+@@ -146,7 +147,8 @@
+       usleep(10000);
+       ioctl(conn_sockfd, FIONREAD, &availb);
+     }
+-    int n=read(conn_sockfd,&r,sizeof(t_result));
++    int n=sock_read_full(conn_sockfd,&r,sizeof(t_result));
++    if (n!=sizeof(t_result)) {cout<<"ERROR: short result from slave "<<conn_clientID<<", "<<(solcount-i)<<" results dropped"<<endl; break;}
+     results_mutex.lock();
+     resultsv.push_back(r);
+     if (r.len==0 || r.query_size==0 || n!=sizeof(t_result)) {cout<<"ERROR: NEW Match received from slave "<<conn_clientID<<" saved to position "<<resultsv.size()<<" looks wrong!"<<endl;
+@@ -211,7 +213,7 @@
+         receive_solutions();
+         //ALG: I don't care about you, just DIE
+         int tp=-1;
+-        write(conn_sockfd,&tp,sizeof(tp));
++        sock_write_full(conn_sockfd,&tp,sizeof(tp));
+         alive_slaves--;
+       }
+       close(conn_sockfd);
+@@ -239,6 +241,10 @@
+     cout<<"ERROR opening socket"<<endl;
+     exit(1);
+   }
++  // SYBR patch: slaves are started with system() after this; without
++  // close-on-exec they inherit the listening socket and keep the port
++  // open after the master exits.
++  fcntl(sockfd, F_SETFD, FD_CLOEXEC);
+   //SET TO BLOCKING!!!!!
+   //int flags = fcntl(sockfd, F_GETFL);
+   //int result = fcntl(sockfd, F_SETFL, flags & ~O_NONBLOCK);
+diff -ru a/analysis/WorkQueue.h b/analysis/WorkQueue.h
+--- a/analysis/WorkQueue.h	2026-11-02 11:01:22.634870108 +0530
++++ b/analysis/WorkQueue.h	2026-11-02 11:01:22.634870108 +0530
+@@ -13,6 +13,32 @@
+ #include <netinet/in.h>
+ #include <sys/socket.h>
+ #include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <errno.h>
++#include <unistd.h>
++
++// SYBR patch: socket reads/writes may transfer fewer bytes than asked;
++// loop until the whole buffer is moved (returns bytes moved, -1 on error).
++static inline ssize_t sock_read_full(int fd, void *buf, size_t n) {
++  size_t done = 0;
++  while (done < n) {
++    ssize_t r = recv(fd, (char *)buf + done, n - done, MSG_WAITALL);
++    if (r < 0 && errno == EINTR) continue;
++    if (r <= 0) return done ? (ssize_t)done : r;
++    done += r;
++  }
++  return done;
++}
++static inline ssize_t sock_write_full(int fd, const void *buf, size_t n) {
++  size_t done = 0;
++  while (done < n) {
++    ssize_t r = send(fd, (const char *)buf + done, n - done, MSG_NOSIGNAL);
++    if (r < 0 && errno == EINTR) continue;
++    if (r <= 0) return done ? (ssize_t)done : r;
++    done += r;
++  }
++  return done;
++}
+ 
+ typedef struct {
+   int targetFrom, targetTo, queryFrom, queryTo;
